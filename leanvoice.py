@@ -2,13 +2,14 @@
 """
 LeanVoice: speech-first audio compaction for time-billed STT services.
 
-The script denoises an input recording, detects speech regions, time-stretches
-speech without changing pitch, and aggressively shortens non-speech gaps.
+The script detects speech regions, time-stretches speech without changing
+pitch, and aggressively shortens non-speech gaps.
 """
 
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import math
 import os
 import shutil
@@ -22,14 +23,12 @@ from pathlib import Path
 
 librosa = None
 np = None
-nr = None
 sf = None
 
 
-def require_audio_dependencies(denoise_backend: str) -> None:
-    global librosa, np, nr, sf
-    needs_noisereduce = denoise_backend in {"auto", "noisereduce"}
-    required = (librosa, np, sf, nr) if needs_noisereduce else (librosa, np, sf)
+def require_audio_dependencies() -> None:
+    global librosa, np, sf
+    required = (librosa, np, sf)
     if all(module is not None for module in required):
         return
 
@@ -37,14 +36,9 @@ def require_audio_dependencies(denoise_backend: str) -> None:
         import librosa as librosa_module
         import numpy as numpy_module
         import soundfile as soundfile_module
-        noisereduce_module = nr
-        if needs_noisereduce:
-            import noisereduce as noisereduce_module
     except ModuleNotFoundError as exc:
         missing = exc.name or "required package"
         package_list = "librosa soundfile numpy"
-        if needs_noisereduce:
-            package_list += " noisereduce"
         print(
             f"Missing dependency: {missing}\n\n"
             "Install dependencies with:\n"
@@ -55,7 +49,6 @@ def require_audio_dependencies(denoise_backend: str) -> None:
 
     librosa = librosa_module
     np = numpy_module
-    nr = noisereduce_module
     sf = soundfile_module
 
 
@@ -122,17 +115,23 @@ WRITABLE_SUFFIXES = {".wav", ".flac", ".ogg", ".aiff", ".aif"}
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Denoise and compact speech audio for time-billed STT services. "
+            "Compact speech audio for time-billed STT services. "
             "Speech is sped up moderately while silent gaps are compressed heavily."
         )
     )
-    parser.add_argument("-i", "--input", required=True, help="원본 오디오 파일 경로")
+    parser.add_argument(
+        "-i",
+        "--input",
+        nargs="+",
+        required=True,
+        help="원본 오디오 파일 경로. 여러 개를 지정하면 병렬로 처리합니다.",
+    )
     parser.add_argument(
         "-o",
         "--output",
         help=(
-            "압축 오디오 저장 경로. 생략 시 입력 파일 옆에 *_lean 확장자로 저장합니다 "
-            "(일반 컨테이너가 아니면 WAV 사용)."
+            "압축 오디오 저장 경로. 입력이 여러 개이면 출력 디렉터리로 사용합니다. "
+            "생략 시 각 입력 파일 옆에 *_lean 확장자로 저장합니다."
         ),
     )
     parser.add_argument(
@@ -146,20 +145,6 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
-        "--no-denoise",
-        action="store_true",
-        help="잡음 제거를 건너뜁니다.",
-    )
-    parser.add_argument(
-        "--denoise-backend",
-        choices=("auto", "none", "noisereduce", "deepfilternet"),
-        default="auto",
-        help=(
-            "잡음 제거 백엔드. auto는 DeepFilterNet CLI를 먼저 시도하고 실패하면 noisereduce를 씁니다. "
-            "기본값: auto"
-        ),
-    )
-    parser.add_argument(
         "--stretch-backend",
         choices=("auto", "rubberband", "ffmpeg", "librosa"),
         default="auto",
@@ -167,6 +152,13 @@ def parse_args() -> argparse.Namespace:
             "발화 배속 백엔드. auto는 rubberband CLI, ffmpeg atempo, librosa 순서로 사용합니다. "
             "기본값: auto"
         ),
+    )
+    parser.add_argument(
+        "-j",
+        "--jobs",
+        type=int,
+        default=0,
+        help="여러 파일 처리 시 병렬 작업 수. 0이면 파일 수와 CPU 수를 기준으로 자동 설정합니다.",
     )
     return parser.parse_args()
 
@@ -228,16 +220,13 @@ def format_runtime(seconds: float) -> str:
     return f"{sec:d}s"
 
 
-def estimate_runtime_seconds(duration: float, backend_description: str, denoise: bool) -> float:
+def estimate_runtime_seconds(duration: float, backend_description: str) -> float:
     if "rubberband" in backend_description:
         seconds_per_audio_second = 0.030
     elif "ffmpeg" in backend_description:
         seconds_per_audio_second = 0.016
     else:
         seconds_per_audio_second = 0.013
-
-    if denoise:
-        seconds_per_audio_second += 0.004
 
     return max(2.0, duration * seconds_per_audio_second)
 
@@ -287,106 +276,6 @@ def show_step(message: str) -> float:
 def finish_step(message: str, start: float) -> None:
     sys.stdout.write(f"{message} done in {format_runtime(time.perf_counter() - start)}\n")
     sys.stdout.flush()
-
-
-def apply_denoise(y: np.ndarray, sr: int) -> np.ndarray:
-    # Stationary-ish background is estimated from the quietest tenth of frames.
-    frame_length = min(2048, max(256, int(sr * 0.046)))
-    hop_length = max(128, frame_length // 4)
-    frame_rms = librosa.feature.rms(
-        y=y,
-        frame_length=frame_length,
-        hop_length=hop_length,
-        center=True,
-    )[0]
-    if frame_rms.size == 0:
-        return y
-
-    quiet_threshold = np.percentile(frame_rms, 10)
-    quiet_frames = frame_rms <= quiet_threshold
-    mask = np.zeros_like(y, dtype=bool)
-    for idx, is_quiet in enumerate(quiet_frames):
-        if not is_quiet:
-            continue
-        start = idx * hop_length
-        stop = min(start + frame_length, y.size)
-        mask[start:stop] = True
-
-    noise_clip = y[mask]
-    if noise_clip.size < sr // 2:
-        noise_clip = None
-
-    reduced = nr.reduce_noise(y=y, sr=sr, y_noise=noise_clip, stationary=False)
-    return np.asarray(reduced, dtype=np.float32)
-
-
-def deepfilter_path() -> str | None:
-    env_path = os.environ.get("LEANVOICE_DEEPFILTER")
-    if env_path and Path(env_path).exists():
-        return env_path
-
-    deepfilter = shutil.which("deepFilter")
-    if deepfilter:
-        return deepfilter
-
-    candidate = Path(sys.executable).with_name("deepFilter")
-    if candidate.exists():
-        return str(candidate)
-    return None
-
-
-def apply_deepfilternet(y: np.ndarray, sr: int) -> np.ndarray:
-    executable = deepfilter_path()
-    if not executable:
-        raise RuntimeError("DeepFilterNet CLI not found")
-
-    with tempfile.TemporaryDirectory(prefix="leanvoice_df_") as tmpdir:
-        tmpdir_path = Path(tmpdir)
-        input_path = tmpdir_path / "input.wav"
-        output_dir = tmpdir_path / "out"
-        output_dir.mkdir()
-        sf.write(input_path, y.astype(np.float32), sr)
-
-        proc = subprocess.run(
-            [
-                executable,
-                str(input_path),
-                "--output-dir",
-                str(output_dir),
-                "--log-level",
-                "none",
-            ],
-            text=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-        if proc.returncode != 0:
-            error = (proc.stderr or proc.stdout or "unknown DeepFilterNet error").strip()
-            raise RuntimeError(error.splitlines()[-1])
-
-        outputs = sorted(output_dir.glob("*.wav"))
-        if not outputs:
-            raise RuntimeError("DeepFilterNet did not create an output wav")
-        enhanced, _ = sf.read(outputs[0], dtype="float32", always_2d=False)
-
-    enhanced = np.asarray(enhanced, dtype=np.float32)
-    if enhanced.ndim == 2:
-        enhanced = np.mean(enhanced, axis=1)
-    return enhanced
-
-
-def apply_denoise_backend(y: np.ndarray, sr: int, backend: str) -> tuple[np.ndarray, str]:
-    if backend == "none":
-        return y, "none"
-
-    if backend in {"auto", "deepfilternet"}:
-        try:
-            return apply_deepfilternet(y, sr), "deepfilternet"
-        except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:
-            if backend == "deepfilternet":
-                raise RuntimeError(f"DeepFilterNet failed: {exc}") from exc
-
-    return apply_denoise(y, sr), "noisereduce"
 
 
 def fade_edges(chunk: np.ndarray, sr: int, fade_ms: float = 5.0) -> np.ndarray:
@@ -713,32 +602,24 @@ def process_audio(
     input_path: Path,
     output_path: Path,
     profile: CompressionProfile,
-    denoise_backend: str,
     stretch_backend: str,
+    verbose: bool = True,
 ) -> tuple[float, float]:
     overall_start = time.perf_counter()
-    step_start = show_step("Loading audio")
+    step_start = show_step("Loading audio") if verbose else time.perf_counter()
     y, sr = librosa.load(input_path, sr=None, mono=True)
     y = np.asarray(y, dtype=np.float32)
     original_peak = float(np.max(np.abs(y))) if y.size else 0.0
     original_duration = librosa.get_duration(y=y, sr=sr)
-    finish_step("Loading audio", step_start)
+    if verbose:
+        finish_step("Loading audio", step_start)
 
     backend_description = describe_stretch_backend(stretch_backend)
-    denoise_enabled = denoise_backend != "none"
-    estimate = estimate_runtime_seconds(original_duration, backend_description, denoise_enabled)
-    print(f"Estimated processing time: about {format_runtime(estimate)}", flush=True)
+    estimate = estimate_runtime_seconds(original_duration, backend_description)
+    if verbose:
+        print(f"Estimated processing time: about {format_runtime(estimate)}", flush=True)
 
-    if denoise_enabled:
-        print(f"Noise reduction: on ({denoise_backend})", flush=True)
-        step_start = show_step("Reducing noise")
-        y, used_denoise_backend = apply_denoise_backend(y, sr, denoise_backend)
-        finish_step("Reducing noise", step_start)
-        print(f"Denoise backend used: {used_denoise_backend}", flush=True)
-    else:
-        print("Noise reduction: off", flush=True)
-
-    step_start = show_step("Detecting speech")
+    step_start = show_step("Detecting speech") if verbose else time.perf_counter()
     intervals = librosa.effects.split(
         y,
         top_db=profile.top_db,
@@ -746,9 +627,10 @@ def process_audio(
         hop_length=512,
     )
     intervals = merge_speech_intervals(intervals, sr, profile.merge_gap_ms)
-    finish_step("Detecting speech", step_start)
+    if verbose:
+        finish_step("Detecting speech", step_start)
 
-    progress = ProgressBar("Compacting audio", total=max(1, len(intervals)))
+    progress = ProgressBar("Compacting audio", total=max(1, len(intervals))) if verbose else None
     compacted, stats = smart_compact(
         y,
         sr,
@@ -757,8 +639,9 @@ def process_audio(
         progress=progress,
         intervals=intervals,
     )
-    progress.done(detail=f"{stats.speech_segments} speech segments")
-    if stats.speech_segments:
+    if progress is not None:
+        progress.done(detail=f"{stats.speech_segments} speech segments")
+    if verbose and stats.speech_segments:
         print(
             "Adaptive speech: "
             f"{stats.speech_segments} segments, "
@@ -767,27 +650,85 @@ def process_audio(
             flush=True,
         )
     compacted = normalize_peak(compacted, original_peak)
-    step_start = show_step("Writing output")
+    step_start = show_step("Writing output") if verbose else time.perf_counter()
     output_path.parent.mkdir(parents=True, exist_ok=True)
     sf.write(output_path, compacted, sr)
-    finish_step("Writing output", step_start)
+    if verbose:
+        finish_step("Writing output", step_start)
 
     output_duration = librosa.get_duration(y=compacted, sr=sr)
-    print(f"Actual processing time: {format_runtime(time.perf_counter() - overall_start)}", flush=True)
+    if verbose:
+        print(f"Actual processing time: {format_runtime(time.perf_counter() - overall_start)}", flush=True)
     return original_duration, output_duration
 
 
-def main() -> int:
-    args = parse_args()
-    input_path = Path(args.input).expanduser()
+def output_path_for(input_path: Path, output: str | None, multiple: bool) -> Path:
+    if not multiple:
+        return choose_output_path(input_path, output)
+
+    if output:
+        output_dir = Path(output).expanduser()
+        suffix = input_path.suffix.lower()
+        if suffix not in WRITABLE_SUFFIXES:
+            suffix = ".wav"
+        return output_dir / f"{input_path.stem}_lean{suffix}"
+
+    return choose_output_path(input_path, None)
+
+
+def process_one_file(
+    input_path_text: str,
+    output_path_text: str,
+    speed: float,
+    stretch_backend: str,
+    verbose: bool,
+) -> tuple[str, str, float, float, float]:
+    require_audio_dependencies()
+    input_path = Path(input_path_text).expanduser()
+    output_path = Path(output_path_text).expanduser()
+    profile = profile_from_speed(speed)
+    start = time.perf_counter()
+    original_duration, output_duration = process_audio(
+        input_path=input_path,
+        output_path=output_path,
+        profile=profile,
+        stretch_backend=stretch_backend,
+        verbose=verbose,
+    )
+    return (
+        str(input_path),
+        str(output_path),
+        original_duration,
+        output_duration,
+        time.perf_counter() - start,
+    )
+
+
+def print_file_summary(
+    input_path: str,
+    output_path: str,
+    original_duration: float,
+    output_duration: float,
+    elapsed: float,
+) -> None:
+    ratio = output_duration / original_duration if original_duration else 0.0
+    savings = 1.0 - ratio if original_duration else 0.0
+    print(f"\nDone: {input_path}", flush=True)
+    print(f"Output:            {output_path}", flush=True)
+    print(f"Original length:   {format_duration(original_duration)} ({original_duration:.2f}s)", flush=True)
+    print(f"Compressed length: {format_duration(output_duration)} ({output_duration:.2f}s)", flush=True)
+    print(f"Length ratio:      {ratio:.1%}", flush=True)
+    print(f"Estimated saving:  {savings:.1%}", flush=True)
+    print(f"Processing time:   {format_runtime(elapsed)}", flush=True)
+
+
+def run_single(args: argparse.Namespace, input_path: Path, output_path: Path) -> int:
     if not input_path.exists():
         print(f"Input file not found: {input_path}", file=sys.stderr)
         return 2
 
-    output_path = choose_output_path(input_path, args.output)
     profile = profile_from_speed(args.speed)
-    denoise_backend = "none" if args.no_denoise else args.denoise_backend
-    require_audio_dependencies(denoise_backend=denoise_backend)
+    require_audio_dependencies()
 
     print(f"Input:  {input_path}", flush=True)
     print(f"Output: {output_path}", flush=True)
@@ -802,23 +743,97 @@ def main() -> int:
     )
     print(f"Stretch backend: {describe_stretch_backend(args.stretch_backend)}", flush=True)
 
+    start = time.perf_counter()
     original_duration, output_duration = process_audio(
         input_path=input_path,
         output_path=output_path,
         profile=profile,
-        denoise_backend=denoise_backend,
         stretch_backend=args.stretch_backend,
+        verbose=True,
     )
-
-    ratio = output_duration / original_duration if original_duration else 0.0
-    savings = 1.0 - ratio if original_duration else 0.0
-
-    print("\nDone", flush=True)
-    print(f"Original length:   {format_duration(original_duration)} ({original_duration:.2f}s)", flush=True)
-    print(f"Compressed length: {format_duration(output_duration)} ({output_duration:.2f}s)", flush=True)
-    print(f"Length ratio:      {ratio:.1%}", flush=True)
-    print(f"Estimated saving:  {savings:.1%}", flush=True)
+    print_file_summary(
+        str(input_path),
+        str(output_path),
+        original_duration,
+        output_duration,
+        time.perf_counter() - start,
+    )
     return 0
+
+
+def run_multiple(args: argparse.Namespace, input_paths: list[Path], output_paths: list[Path]) -> int:
+    missing = [path for path in input_paths if not path.exists()]
+    if missing:
+        for path in missing:
+            print(f"Input file not found: {path}", file=sys.stderr)
+        return 2
+
+    cpu_count = os.cpu_count() or 1
+    jobs = args.jobs if args.jobs > 0 else min(len(input_paths), cpu_count)
+    jobs = max(1, min(jobs, len(input_paths)))
+
+    print(f"Processing {len(input_paths)} files with {jobs} parallel workers", flush=True)
+    print(f"Stretch backend: {describe_stretch_backend(args.stretch_backend)}", flush=True)
+
+    progress = ProgressBar("Files", total=len(input_paths))
+    results: list[tuple[str, str, float, float, float]] = []
+    errors: list[tuple[str, str]] = []
+
+    executor: concurrent.futures.Executor
+    try:
+        executor = concurrent.futures.ProcessPoolExecutor(max_workers=jobs)
+        executor_kind = "process"
+    except (OSError, PermissionError):
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=jobs)
+        executor_kind = "thread"
+        print("Process workers unavailable; using thread workers instead", flush=True)
+
+    with executor:
+        print(f"Worker mode: {executor_kind}", flush=True)
+        future_to_input = {
+            executor.submit(
+                process_one_file,
+                str(input_path),
+                str(output_path),
+                args.speed,
+                args.stretch_backend,
+                False,
+            ): str(input_path)
+            for input_path, output_path in zip(input_paths, output_paths)
+        }
+
+        completed = 0
+        for future in concurrent.futures.as_completed(future_to_input):
+            input_path = future_to_input[future]
+            completed += 1
+            try:
+                results.append(future.result())
+            except Exception as exc:
+                errors.append((input_path, str(exc)))
+            progress.update(completed, detail=f"{completed}/{len(input_paths)} files", force=True)
+
+    progress.done(detail=f"{len(results)} succeeded, {len(errors)} failed")
+
+    for result in sorted(results, key=lambda item: item[0]):
+        print_file_summary(*result)
+
+    if errors:
+        print("\nErrors:", file=sys.stderr)
+        for input_path, error in errors:
+            print(f"- {input_path}: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def main() -> int:
+    args = parse_args()
+    input_paths = [Path(value).expanduser() for value in args.input]
+    multiple = len(input_paths) > 1
+    output_paths = [output_path_for(path, args.output, multiple) for path in input_paths]
+
+    if multiple:
+        return run_multiple(args, input_paths, output_paths)
+    return run_single(args, input_paths[0], output_paths[0])
 
 
 if __name__ == "__main__":

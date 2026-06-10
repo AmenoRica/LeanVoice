@@ -1,8 +1,8 @@
 # LeanVoice
 
-LeanVoice is a small Python CLI that preprocesses speech audio for time-billed STT services.
+LeanVoice is a small Python CLI that compacts speech audio for time-billed STT services.
 
-It keeps spoken content intelligible, shortens non-speech gaps aggressively, adapts speech speed by speaking density, and can reduce background noise before compression.
+It keeps spoken content intelligible, shortens non-speech gaps aggressively, and adapts speech speed by speaking density.
 
 ## Install
 
@@ -16,15 +16,20 @@ It keeps spoken content intelligible, shortens non-speech gaps aggressively, ada
 ./use.sh -i input.wav
 ```
 
+Multiple files are processed in parallel:
+
+```bash
+./use.sh -i first.wav second.mp3 third.m4a -o outputs/ -j 3
+```
+
 Options:
 
 ```bash
--i, --input       Input audio path
--o, --output      Output path. Defaults to <input>_lean.wav or matching writable suffix
+-i, --input       One or more input audio paths
+-o, --output      Output path for one file, or output directory for multiple files
 -s, --speed       Compression level: 1 gentle, 2 default, 3 strong. Default: 2
---no-denoise      Skip noise reduction
---denoise-backend auto|none|noisereduce|deepfilternet
 --stretch-backend auto|rubberband|ffmpeg|librosa
+-j, --jobs        Parallel jobs for multiple inputs. Default: auto
 ```
 
 Examples:
@@ -32,9 +37,8 @@ Examples:
 ```bash
 ./use.sh -i meeting.wav -s 2
 ./use.sh -i meeting.wav -o meeting_lean.wav -s 3
-./use.sh -i meeting.wav --no-denoise
-./use.sh -i meeting.wav --denoise-backend noisereduce
 ./use.sh -i meeting.wav --stretch-backend ffmpeg
+./use.sh -i a.wav b.wav c.wav -o lean_outputs/ -j 3
 ```
 
 During processing, LeanVoice prints an estimated runtime and a compact progress bar with elapsed time and ETA.
@@ -64,23 +68,11 @@ Benchmark summary:
 | `ffmpeg` | 4 | 36.33s | 9.08s | 47.7% |
 | `librosa` | 4 | 30.21s | 7.55s | 47.8% |
 
-Denoise benchmark summary:
-
-| Denoise option | Backend used | Runs | Total runtime | Avg saving | Notes |
-|---|---|---:|---:|---:|---|
-| `none` | none | 4 | 17.78s | 35.6% | Fastest, but VAD keeps more noise as speech |
-| `noisereduce` | noisereduce | 4 | 43.45s | 47.7% | Current stable default fallback |
-| `auto` | noisereduce | 4 | 46.35s | 47.7% | DeepFilterNet was attempted but fell back in this Python 3.14 test env |
-| `deepfilternet` | unavailable | 0 | n/a | n/a | Optional high-quality path; installed CLI failed with current torchaudio API |
-
-See `samples/denoise_benchmark/denoise_results.csv` for per-sample results.
-
 ## Notes
 
 - Speech is compressed with pitch-preserving time stretching.
 - Dense, fast speech is sped up less; sparse, slow speech is sped up more.
 - Nearby speech fragments are merged before stretching, and very short fragments are left untouched to reduce artifacts.
-- `auto` denoise tries DeepFilterNet first, then falls back to noisereduce.
 - `auto` prefers Rubber Band CLI, then FFmpeg `atempo`, then librosa.
 - The CLI shows stage progress, elapsed time, and ETA while compacting audio.
 - Silence and breath-like gaps are shortened more aggressively than speech.
