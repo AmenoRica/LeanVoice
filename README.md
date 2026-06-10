@@ -53,6 +53,14 @@ Included presidential speech inputs:
 Backend benchmark outputs are included for `rubberband`, `ffmpeg`, and `librosa`.
 See `samples/backend_benchmark/backend_results.csv` for detailed runtime and compression results.
 
+Benchmark summary:
+
+| Backend | Runs | Total runtime | Avg runtime | Avg saving |
+|---|---:|---:|---:|---:|
+| `rubberband` | 4 | 71.21s | 17.80s | 47.8% |
+| `ffmpeg` | 4 | 36.33s | 9.08s | 47.7% |
+| `librosa` | 4 | 30.21s | 7.55s | 47.8% |
+
 ## Notes
 
 - Speech is compressed with pitch-preserving time stretching.
