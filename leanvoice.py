@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -25,9 +26,10 @@ nr = None
 sf = None
 
 
-def require_audio_dependencies(denoise: bool) -> None:
+def require_audio_dependencies(denoise_backend: str) -> None:
     global librosa, np, nr, sf
-    required = (librosa, np, sf) if not denoise else (librosa, np, nr, sf)
+    needs_noisereduce = denoise_backend in {"auto", "noisereduce"}
+    required = (librosa, np, sf, nr) if needs_noisereduce else (librosa, np, sf)
     if all(module is not None for module in required):
         return
 
@@ -36,12 +38,12 @@ def require_audio_dependencies(denoise: bool) -> None:
         import numpy as numpy_module
         import soundfile as soundfile_module
         noisereduce_module = nr
-        if denoise:
+        if needs_noisereduce:
             import noisereduce as noisereduce_module
     except ModuleNotFoundError as exc:
         missing = exc.name or "required package"
         package_list = "librosa soundfile numpy"
-        if denoise:
+        if needs_noisereduce:
             package_list += " noisereduce"
         print(
             f"Missing dependency: {missing}\n\n"
@@ -149,6 +151,15 @@ def parse_args() -> argparse.Namespace:
         help="잡음 제거를 건너뜁니다.",
     )
     parser.add_argument(
+        "--denoise-backend",
+        choices=("auto", "none", "noisereduce", "deepfilternet"),
+        default="auto",
+        help=(
+            "잡음 제거 백엔드. auto는 DeepFilterNet CLI를 먼저 시도하고 실패하면 noisereduce를 씁니다. "
+            "기본값: auto"
+        ),
+    )
+    parser.add_argument(
         "--stretch-backend",
         choices=("auto", "rubberband", "ffmpeg", "librosa"),
         default="auto",
@@ -206,6 +217,78 @@ def format_duration(seconds: float) -> str:
     return f"{minutes:d}:{sec:02d}"
 
 
+def format_runtime(seconds: float) -> str:
+    seconds = max(0, int(round(seconds)))
+    minutes, sec = divmod(seconds, 60)
+    hours, minutes = divmod(minutes, 60)
+    if hours:
+        return f"{hours:d}h {minutes:02d}m {sec:02d}s"
+    if minutes:
+        return f"{minutes:d}m {sec:02d}s"
+    return f"{sec:d}s"
+
+
+def estimate_runtime_seconds(duration: float, backend_description: str, denoise: bool) -> float:
+    if "rubberband" in backend_description:
+        seconds_per_audio_second = 0.030
+    elif "ffmpeg" in backend_description:
+        seconds_per_audio_second = 0.016
+    else:
+        seconds_per_audio_second = 0.013
+
+    if denoise:
+        seconds_per_audio_second += 0.004
+
+    return max(2.0, duration * seconds_per_audio_second)
+
+
+class ProgressBar:
+    def __init__(self, label: str, total: int, width: int = 28) -> None:
+        self.label = label
+        self.total = max(1, total)
+        self.width = width
+        self.start = time.perf_counter()
+        self.last_draw = 0.0
+
+    def update(self, current: int, detail: str = "", force: bool = False) -> None:
+        now = time.perf_counter()
+        if not force and now - self.last_draw < 0.2 and current < self.total:
+            return
+
+        current = min(max(0, current), self.total)
+        ratio = current / self.total
+        filled = int(self.width * ratio)
+        bar = "#" * filled + "-" * (self.width - filled)
+        elapsed = now - self.start
+        eta = (elapsed / ratio - elapsed) if ratio > 0 else 0.0
+        suffix = f" | {detail}" if detail else ""
+        sys.stdout.write(
+            "\r"
+            f"{self.label}: [{bar}] {ratio:6.1%} "
+            f"elapsed {format_runtime(elapsed)} "
+            f"eta {format_runtime(eta)}"
+            f"{suffix}"
+        )
+        sys.stdout.flush()
+        self.last_draw = now
+
+    def done(self, detail: str = "") -> None:
+        self.update(self.total, detail=detail, force=True)
+        sys.stdout.write("\n")
+        sys.stdout.flush()
+
+
+def show_step(message: str) -> float:
+    sys.stdout.write(f"{message}...\n")
+    sys.stdout.flush()
+    return time.perf_counter()
+
+
+def finish_step(message: str, start: float) -> None:
+    sys.stdout.write(f"{message} done in {format_runtime(time.perf_counter() - start)}\n")
+    sys.stdout.flush()
+
+
 def apply_denoise(y: np.ndarray, sr: int) -> np.ndarray:
     # Stationary-ish background is estimated from the quietest tenth of frames.
     frame_length = min(2048, max(256, int(sr * 0.046)))
@@ -235,6 +318,75 @@ def apply_denoise(y: np.ndarray, sr: int) -> np.ndarray:
 
     reduced = nr.reduce_noise(y=y, sr=sr, y_noise=noise_clip, stationary=False)
     return np.asarray(reduced, dtype=np.float32)
+
+
+def deepfilter_path() -> str | None:
+    env_path = os.environ.get("LEANVOICE_DEEPFILTER")
+    if env_path and Path(env_path).exists():
+        return env_path
+
+    deepfilter = shutil.which("deepFilter")
+    if deepfilter:
+        return deepfilter
+
+    candidate = Path(sys.executable).with_name("deepFilter")
+    if candidate.exists():
+        return str(candidate)
+    return None
+
+
+def apply_deepfilternet(y: np.ndarray, sr: int) -> np.ndarray:
+    executable = deepfilter_path()
+    if not executable:
+        raise RuntimeError("DeepFilterNet CLI not found")
+
+    with tempfile.TemporaryDirectory(prefix="leanvoice_df_") as tmpdir:
+        tmpdir_path = Path(tmpdir)
+        input_path = tmpdir_path / "input.wav"
+        output_dir = tmpdir_path / "out"
+        output_dir.mkdir()
+        sf.write(input_path, y.astype(np.float32), sr)
+
+        proc = subprocess.run(
+            [
+                executable,
+                str(input_path),
+                "--output-dir",
+                str(output_dir),
+                "--log-level",
+                "none",
+            ],
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        if proc.returncode != 0:
+            error = (proc.stderr or proc.stdout or "unknown DeepFilterNet error").strip()
+            raise RuntimeError(error.splitlines()[-1])
+
+        outputs = sorted(output_dir.glob("*.wav"))
+        if not outputs:
+            raise RuntimeError("DeepFilterNet did not create an output wav")
+        enhanced, _ = sf.read(outputs[0], dtype="float32", always_2d=False)
+
+    enhanced = np.asarray(enhanced, dtype=np.float32)
+    if enhanced.ndim == 2:
+        enhanced = np.mean(enhanced, axis=1)
+    return enhanced
+
+
+def apply_denoise_backend(y: np.ndarray, sr: int, backend: str) -> tuple[np.ndarray, str]:
+    if backend == "none":
+        return y, "none"
+
+    if backend in {"auto", "deepfilternet"}:
+        try:
+            return apply_deepfilternet(y, sr), "deepfilternet"
+        except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:
+            if backend == "deepfilternet":
+                raise RuntimeError(f"DeepFilterNet failed: {exc}") from exc
+
+    return apply_denoise(y, sr), "noisereduce"
 
 
 def fade_edges(chunk: np.ndarray, sr: int, fade_ms: float = 5.0) -> np.ndarray:
@@ -491,14 +643,17 @@ def smart_compact(
     sr: int,
     profile: CompressionProfile,
     stretch_backend: str,
+    progress: ProgressBar | None = None,
+    intervals: np.ndarray | None = None,
 ) -> tuple[np.ndarray, AdaptiveStats]:
-    intervals = librosa.effects.split(
-        y,
-        top_db=profile.top_db,
-        frame_length=2048,
-        hop_length=512,
-    )
-    intervals = merge_speech_intervals(intervals, sr, profile.merge_gap_ms)
+    if intervals is None:
+        intervals = librosa.effects.split(
+            y,
+            top_db=profile.top_db,
+            frame_length=2048,
+            hop_length=512,
+        )
+        intervals = merge_speech_intervals(intervals, sr, profile.merge_gap_ms)
 
     if len(intervals) == 0:
         compacted = time_stretch(
@@ -513,7 +668,7 @@ def smart_compact(
     parts: list[np.ndarray] = []
     speeds: list[tuple[float, float]] = []
     cursor = 0
-    for start, stop in intervals:
+    for index, (start, stop) in enumerate(intervals, start=1):
         if start > cursor:
             parts.append(compress_silence(y[cursor:start], sr, profile))
 
@@ -529,6 +684,8 @@ def smart_compact(
         )
         parts.append(speech)
         cursor = stop
+        if progress is not None:
+            progress.update(index, detail=f"segment {index}/{len(intervals)}")
 
     if cursor < y.size:
         parts.append(compress_silence(y[cursor:], sr, profile))
@@ -556,33 +713,67 @@ def process_audio(
     input_path: Path,
     output_path: Path,
     profile: CompressionProfile,
-    denoise: bool,
+    denoise_backend: str,
     stretch_backend: str,
 ) -> tuple[float, float]:
+    overall_start = time.perf_counter()
+    step_start = show_step("Loading audio")
     y, sr = librosa.load(input_path, sr=None, mono=True)
     y = np.asarray(y, dtype=np.float32)
     original_peak = float(np.max(np.abs(y))) if y.size else 0.0
     original_duration = librosa.get_duration(y=y, sr=sr)
+    finish_step("Loading audio", step_start)
 
-    if denoise:
-        print("Noise reduction: on")
-        y = apply_denoise(y, sr)
+    backend_description = describe_stretch_backend(stretch_backend)
+    denoise_enabled = denoise_backend != "none"
+    estimate = estimate_runtime_seconds(original_duration, backend_description, denoise_enabled)
+    print(f"Estimated processing time: about {format_runtime(estimate)}", flush=True)
+
+    if denoise_enabled:
+        print(f"Noise reduction: on ({denoise_backend})", flush=True)
+        step_start = show_step("Reducing noise")
+        y, used_denoise_backend = apply_denoise_backend(y, sr, denoise_backend)
+        finish_step("Reducing noise", step_start)
+        print(f"Denoise backend used: {used_denoise_backend}", flush=True)
     else:
-        print("Noise reduction: off")
+        print("Noise reduction: off", flush=True)
 
-    compacted, stats = smart_compact(y, sr, profile, stretch_backend)
+    step_start = show_step("Detecting speech")
+    intervals = librosa.effects.split(
+        y,
+        top_db=profile.top_db,
+        frame_length=2048,
+        hop_length=512,
+    )
+    intervals = merge_speech_intervals(intervals, sr, profile.merge_gap_ms)
+    finish_step("Detecting speech", step_start)
+
+    progress = ProgressBar("Compacting audio", total=max(1, len(intervals)))
+    compacted, stats = smart_compact(
+        y,
+        sr,
+        profile,
+        stretch_backend,
+        progress=progress,
+        intervals=intervals,
+    )
+    progress.done(detail=f"{stats.speech_segments} speech segments")
     if stats.speech_segments:
         print(
             "Adaptive speech: "
             f"{stats.speech_segments} segments, "
             f"avg x{stats.avg_speech_speed:.2f}, "
-            f"range x{stats.min_speech_speed:.2f}-x{stats.max_speech_speed:.2f}"
+            f"range x{stats.min_speech_speed:.2f}-x{stats.max_speech_speed:.2f}",
+            flush=True,
         )
     compacted = normalize_peak(compacted, original_peak)
+    step_start = show_step("Writing output")
     output_path.parent.mkdir(parents=True, exist_ok=True)
     sf.write(output_path, compacted, sr)
+    finish_step("Writing output", step_start)
 
     output_duration = librosa.get_duration(y=compacted, sr=sr)
+    print(f"Actual processing time: {format_runtime(time.perf_counter() - overall_start)}", flush=True)
     return original_duration, output_duration
 
 
@@ -595,36 +786,38 @@ def main() -> int:
 
     output_path = choose_output_path(input_path, args.output)
     profile = profile_from_speed(args.speed)
-    require_audio_dependencies(denoise=not args.no_denoise)
+    denoise_backend = "none" if args.no_denoise else args.denoise_backend
+    require_audio_dependencies(denoise_backend=denoise_backend)
 
-    print(f"Input:  {input_path}")
-    print(f"Output: {output_path}")
+    print(f"Input:  {input_path}", flush=True)
+    print(f"Output: {output_path}", flush=True)
     print(
         "Profile: "
         f"adaptive speech x{profile.speech_min_speed:.2f}-{profile.speech_max_speed:.2f} "
         f"(base x{profile.speech_speed:.2f}), "
         f"silence keep {profile.silence_keep:.0%}, "
         f"max silence {profile.max_silence_ms}ms, "
-        f"merge gaps <= {profile.merge_gap_ms}ms"
+        f"merge gaps <= {profile.merge_gap_ms}ms",
+        flush=True,
     )
-    print(f"Stretch backend: {describe_stretch_backend(args.stretch_backend)}")
+    print(f"Stretch backend: {describe_stretch_backend(args.stretch_backend)}", flush=True)
 
     original_duration, output_duration = process_audio(
         input_path=input_path,
         output_path=output_path,
         profile=profile,
-        denoise=not args.no_denoise,
+        denoise_backend=denoise_backend,
         stretch_backend=args.stretch_backend,
     )
 
     ratio = output_duration / original_duration if original_duration else 0.0
     savings = 1.0 - ratio if original_duration else 0.0
 
-    print("\nDone")
-    print(f"Original length:   {format_duration(original_duration)} ({original_duration:.2f}s)")
-    print(f"Compressed length: {format_duration(output_duration)} ({output_duration:.2f}s)")
-    print(f"Length ratio:      {ratio:.1%}")
-    print(f"Estimated saving:  {savings:.1%}")
+    print("\nDone", flush=True)
+    print(f"Original length:   {format_duration(original_duration)} ({original_duration:.2f}s)", flush=True)
+    print(f"Compressed length: {format_duration(output_duration)} ({output_duration:.2f}s)", flush=True)
+    print(f"Length ratio:      {ratio:.1%}", flush=True)
+    print(f"Estimated saving:  {savings:.1%}", flush=True)
     return 0
 
 
