@@ -1,0 +1,5 @@
+id,speaker,title,source,original_length,input_path,source_note
+pres_01_rhee,이승만,이승만 취임선서,대통령기록관,0:31,samples/backend_benchmark/inputs/pres_01_rhee.mp3,행정안전부 대통령기록관 대통령연설기록(음성)
+pres_03_choi,최규하,대통령 인사,대통령기록관,11:22,samples/backend_benchmark/inputs/pres_03_choi.mp3,행정안전부 대통령기록관 대통령연설기록(음성)
+pres_05_roh_tae_woo,노태우,노태우 대통령 동남아순방7,대통령기록관,18:25,samples/backend_benchmark/inputs/pres_05_roh_tae_woo.mp3,행정안전부 대통령기록관 대통령연설기록(음성)
+pres_06_kim_young_sam,김영삼,LA교민 리셉션,대통령기록관,20:08,samples/backend_benchmark/inputs/pres_06_kim_young_sam.mp3,행정안전부 대통령기록관 대통령연설기록(음성)

@@ -1,0 +1,24 @@
+.venv/
+__pycache__/
+*.py[cod]
+.DS_Store
+
+# Local audio inputs/outputs used while testing
+*.wav
+*.mp3
+*.m4a
+*.flac
+*.ogg
+*.aiff
+*.aif
+
+# Curated benchmark samples checked into the repository.
+!samples/
+!samples/backend_benchmark/
+!samples/backend_benchmark/*.csv
+!samples/backend_benchmark/README.md
+!samples/backend_benchmark/inputs/
+!samples/backend_benchmark/inputs/pres_*.mp3
+!samples/backend_benchmark/outputs/
+!samples/backend_benchmark/outputs/*/
+!samples/backend_benchmark/outputs/*/pres_*.wav
